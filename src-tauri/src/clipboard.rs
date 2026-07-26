@@ -3,7 +3,7 @@ use crate::input::{self, EnigoState};
 use crate::settings::TypingTool;
 use crate::settings::{get_settings, AutoSubmitKey, ClipboardHandling, PasteMethod};
 use enigo::{Direction, Enigo, Key, Keyboard};
-use log::info;
+use log::{info, warn};
 use std::process::Command;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -99,20 +99,31 @@ fn paste_via_clipboard(
     Ok(())
 }
 
-/// Iterates over a list of `(availability_check, action)` pairs and runs the
-/// first action whose tool is available. Returns `true` if a tool handled the
-/// request, `false` if all checks failed (so the caller can fall back).
+/// One entry in an ordered typing-tool cascade.
 #[cfg(target_os = "linux")]
-#[allow(clippy::type_complexity)]
-fn try_tools_in_order(tools: &[(&dyn Fn() -> bool, &dyn Fn() -> Result<(), String>)]) -> bool {
-    for (is_available, run) in tools {
-        if is_available() {
-            match run() {
-                Ok(()) => return true,
-                Err(e) => {
-                    log::warn!("Typing tool failed, trying next: {}", e);
-                }
-            }
+struct ToolCandidate<C: ?Sized> {
+    /// Tool name, used in log messages.
+    name: &'static str,
+    /// Whether this tool can be used in the current session.
+    is_available: fn() -> bool,
+    /// Runs the tool. Returning `Err` falls through to the next candidate.
+    run: fn(&C) -> Result<(), String>,
+}
+
+/// Runs the first available candidate in order. If a candidate's action
+/// fails, the next available candidate is tried. Returns `true` when a
+/// candidate handled the request, `false` when none did (so the caller can
+/// fall back to enigo).
+#[cfg(target_os = "linux")]
+fn try_tools_in_order<C: ?Sized>(candidates: &[ToolCandidate<C>], ctx: &C) -> bool {
+    for candidate in candidates {
+        if !(candidate.is_available)() {
+            continue;
+        }
+        info!("Using typing tool: {}", candidate.name);
+        match (candidate.run)(ctx) {
+            Ok(()) => return true,
+            Err(e) => warn!("{} failed, trying next tool: {}", candidate.name, e),
         }
     }
     false
@@ -125,32 +136,43 @@ fn try_send_key_combo_linux(paste_method: &PasteMethod) -> Result<bool, String> 
     if is_wayland() {
         // Wayland: prefer wtype (but not on KDE), then dotool, then ydotool
         // Note: wtype doesn't work on KDE (no zwp_virtual_keyboard_manager_v1 support)
-        Ok(try_tools_in_order(&[
-            (&|| !is_kde_wayland() && is_wtype_available(), &|| {
-                info!("Using wtype for key combo");
-                send_key_combo_via_wtype(paste_method)
-            }),
-            (&is_dotool_available, &|| {
-                info!("Using dotool for key combo");
-                send_key_combo_via_dotool(paste_method)
-            }),
-            (&is_ydotool_available, &|| {
-                info!("Using ydotool for key combo");
-                send_key_combo_via_ydotool(paste_method)
-            }),
-        ]))
+        Ok(try_tools_in_order(
+            &[
+                ToolCandidate {
+                    name: "wtype",
+                    is_available: wtype_available_not_kde,
+                    run: send_key_combo_via_wtype,
+                },
+                ToolCandidate {
+                    name: "dotool",
+                    is_available: is_dotool_available,
+                    run: send_key_combo_via_dotool,
+                },
+                ToolCandidate {
+                    name: "ydotool",
+                    is_available: is_ydotool_available,
+                    run: send_key_combo_via_ydotool,
+                },
+            ],
+            paste_method,
+        ))
     } else {
         // X11: prefer xdotool, then ydotool
-        Ok(try_tools_in_order(&[
-            (&is_xdotool_available, &|| {
-                info!("Using xdotool for key combo");
-                send_key_combo_via_xdotool(paste_method)
-            }),
-            (&is_ydotool_available, &|| {
-                info!("Using ydotool for key combo");
-                send_key_combo_via_ydotool(paste_method)
-            }),
-        ]))
+        Ok(try_tools_in_order(
+            &[
+                ToolCandidate {
+                    name: "xdotool",
+                    is_available: is_xdotool_available,
+                    run: send_key_combo_via_xdotool,
+                },
+                ToolCandidate {
+                    name: "ydotool",
+                    is_available: is_ydotool_available,
+                    run: send_key_combo_via_ydotool,
+                },
+            ],
+            paste_method,
+        ))
     }
 }
 
@@ -198,36 +220,48 @@ fn try_direct_typing_linux(text: &str, preferred_tool: TypingTool) -> Result<boo
         // KDE Wayland: prefer kwtype (uses KDE Fake Input protocol, supports umlauts)
         // Wayland: prefer wtype, then dotool, then ydotool
         // Note: wtype doesn't work on KDE (no zwp_virtual_keyboard_manager_v1 support)
-        Ok(try_tools_in_order(&[
-            (&|| is_kde_wayland() && is_kwtype_available(), &|| {
-                info!("Using kwtype for direct text input on KDE Wayland");
-                type_text_via_kwtype(text)
-            }),
-            (&|| !is_kde_wayland() && is_wtype_available(), &|| {
-                info!("Using wtype for direct text input");
-                type_text_via_wtype(text)
-            }),
-            (&is_dotool_available, &|| {
-                info!("Using dotool for direct text input");
-                type_text_via_dotool(text)
-            }),
-            (&is_ydotool_available, &|| {
-                info!("Using ydotool for direct text input");
-                type_text_via_ydotool(text)
-            }),
-        ]))
+        Ok(try_tools_in_order(
+            &[
+                ToolCandidate {
+                    name: "kwtype",
+                    is_available: kwtype_available_on_kde,
+                    run: type_text_via_kwtype,
+                },
+                ToolCandidate {
+                    name: "wtype",
+                    is_available: wtype_available_not_kde,
+                    run: type_text_via_wtype,
+                },
+                ToolCandidate {
+                    name: "dotool",
+                    is_available: is_dotool_available,
+                    run: type_text_via_dotool,
+                },
+                ToolCandidate {
+                    name: "ydotool",
+                    is_available: is_ydotool_available,
+                    run: type_text_via_ydotool,
+                },
+            ],
+            text,
+        ))
     } else {
         // X11: prefer xdotool, then ydotool
-        Ok(try_tools_in_order(&[
-            (&is_xdotool_available, &|| {
-                info!("Using xdotool for direct text input");
-                type_text_via_xdotool(text)
-            }),
-            (&is_ydotool_available, &|| {
-                info!("Using ydotool for direct text input");
-                type_text_via_ydotool(text)
-            }),
-        ]))
+        Ok(try_tools_in_order(
+            &[
+                ToolCandidate {
+                    name: "xdotool",
+                    is_available: is_xdotool_available,
+                    run: type_text_via_xdotool,
+                },
+                ToolCandidate {
+                    name: "ydotool",
+                    is_available: is_ydotool_available,
+                    run: type_text_via_ydotool,
+                },
+            ],
+            text,
+        ))
     }
 }
 
@@ -262,6 +296,20 @@ fn is_wtype_available() -> bool {
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+/// wtype requires zwp_virtual_keyboard_manager_v1, which KDE KWin does not
+/// support, so it is only a candidate on non-KDE Wayland sessions.
+#[cfg(target_os = "linux")]
+fn wtype_available_not_kde() -> bool {
+    !is_kde_wayland() && is_wtype_available()
+}
+
+/// kwtype speaks KDE's Fake Input protocol, so it is only a candidate on
+/// KDE Wayland sessions.
+#[cfg(target_os = "linux")]
+fn kwtype_available_on_kde() -> bool {
+    is_kde_wayland() && is_kwtype_available()
 }
 
 /// Check if dotool is available (another Wayland text input tool)
@@ -460,13 +508,12 @@ fn send_key_combo_via_wtype(paste_method: &PasteMethod) -> Result<(), String> {
 /// Send a key combination (e.g., Ctrl+V) via dotool.
 #[cfg(target_os = "linux")]
 fn send_key_combo_via_dotool(paste_method: &PasteMethod) -> Result<(), String> {
-    let command;
-    match paste_method {
-        PasteMethod::CtrlV => command = "echo key ctrl+v | dotool",
-        PasteMethod::ShiftInsert => command = "echo key shift+insert | dotool",
-        PasteMethod::CtrlShiftV => command = "echo key ctrl+shift+v | dotool",
+    let command = match paste_method {
+        PasteMethod::CtrlV => "echo key ctrl+v | dotool",
+        PasteMethod::ShiftInsert => "echo key shift+insert | dotool",
+        PasteMethod::CtrlShiftV => "echo key ctrl+shift+v | dotool",
         _ => return Err("Unsupported paste method".into()),
-    }
+    };
     use std::process::Stdio;
     let status = Command::new("sh")
         .arg("-c")
@@ -707,5 +754,116 @@ mod tests {
         assert!(should_send_auto_submit(true, PasteMethod::Direct));
         assert!(should_send_auto_submit(true, PasteMethod::CtrlShiftV));
         assert!(should_send_auto_submit(true, PasteMethod::ShiftInsert));
+    }
+}
+
+/// Behavior tests for the ordered typing-tool cascade. Linux-only because the
+/// cascade itself is only compiled there. Each test passes its own recorder as
+/// the cascade context, so the tests stay independent under parallel execution
+/// (which also proves the context is passed through to `run`).
+#[cfg(all(test, target_os = "linux"))]
+mod cascade_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Per-test record of which candidates ran.
+    #[derive(Default)]
+    struct Recorder {
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl Recorder {
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    fn available() -> bool {
+        true
+    }
+
+    fn unavailable() -> bool {
+        false
+    }
+
+    fn ok_a(rec: &Recorder) -> Result<(), String> {
+        rec.calls.lock().unwrap().push("a");
+        Ok(())
+    }
+
+    fn ok_b(rec: &Recorder) -> Result<(), String> {
+        rec.calls.lock().unwrap().push("b");
+        Ok(())
+    }
+
+    fn fail_a(rec: &Recorder) -> Result<(), String> {
+        rec.calls.lock().unwrap().push("a");
+        Err("boom".into())
+    }
+
+    #[test]
+    fn cascade_runs_first_available_candidate_only() {
+        let rec = Recorder::default();
+        let tools = [
+            ToolCandidate {
+                name: "a",
+                is_available: unavailable,
+                run: ok_a,
+            },
+            ToolCandidate {
+                name: "b",
+                is_available: available,
+                run: ok_b,
+            },
+        ];
+
+        assert!(try_tools_in_order(&tools, &rec));
+        assert_eq!(rec.calls(), ["b"]);
+    }
+
+    #[test]
+    fn cascade_falls_through_to_next_candidate_on_error() {
+        let rec = Recorder::default();
+        let tools = [
+            ToolCandidate {
+                name: "a",
+                is_available: available,
+                run: fail_a,
+            },
+            ToolCandidate {
+                name: "b",
+                is_available: available,
+                run: ok_b,
+            },
+        ];
+
+        assert!(try_tools_in_order(&tools, &rec));
+        assert_eq!(rec.calls(), ["a", "b"]);
+    }
+
+    #[test]
+    fn cascade_returns_false_when_no_candidate_is_available() {
+        let rec = Recorder::default();
+        let tools = [ToolCandidate {
+            name: "a",
+            is_available: unavailable,
+            run: ok_a,
+        }];
+
+        assert!(!try_tools_in_order(&tools, &rec));
+        assert_eq!(rec.calls(), Vec::<&'static str>::new());
+    }
+
+    #[test]
+    fn cascade_returns_false_when_all_available_runs_fail() {
+        let rec = Recorder::default();
+        let tools = [ToolCandidate {
+            name: "a",
+            is_available: available,
+            run: fail_a,
+        }];
+
+        assert!(!try_tools_in_order(&tools, &rec));
+        assert_eq!(rec.calls(), ["a"]);
     }
 }
