@@ -247,3 +247,29 @@ bun run tauri dev
 # Or compile a release binary without the installer/signing step:
 bun run tauri build --no-bundle
 ```
+
+### Linux: WebKit2GTK fails with `undefined symbol: __libc_pthread_init, version GLIBC_PRIVATE`
+
+On Kubuntu (and other Ubuntu-based distros with snap installed), the `WebKitNetworkProcess`
+child process spawned by WebKit2GTK can pick up snap's `core20` libraries instead of the
+system ones. The snap glibc 2.31 `libpthread.so.0` lacks the `__libc_pthread_init` symbol
+that the system glibc exports, causing a symbol lookup error:
+
+```
+/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess: symbol lookup error:
+/snap/core20/current/lib/x86_64-linux-gnu/libpthread.so.0: undefined symbol:
+__libc_pthread_init, version GLIBC_PRIVATE
+```
+
+**Fix:** Use the `tauri:dev` npm script which filters snap library paths from `LD_LIBRARY_PATH`
+before launching the dev server:
+
+```bash
+bun run tauri:dev
+```
+
+Or manually filter snap paths before running the dev command:
+
+```bash
+LD_LIBRARY_PATH=$(echo "$LD_LIBRARY_PATH" | tr ':' '\n' | grep -v '/snap/' | paste -sd ':' -) bun tauri dev
+```
