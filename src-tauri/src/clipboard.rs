@@ -12,13 +12,21 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(target_os = "linux")]
 use crate::utils::{is_kde_wayland, is_wayland};
 
+#[cfg(target_os = "linux")]
+const ENIGO_MISSING_HINT: &str = "Input simulation failed to initialize at startup. On Wayland, install a native typing tool and restart (ydotool or kwtype on KDE, wtype or dotool on other compositors; e.g. sudo apt install ydotool), or switch to a paste method that uses X11.";
+#[cfg(target_os = "macos")]
+const ENIGO_MISSING_HINT: &str = "Input simulation failed to initialize at startup. Grant accessibility permission in System Settings and restart the app.";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const ENIGO_MISSING_HINT: &str =
+    "Input simulation failed to initialize at startup. Restart the app and check the logs for details.";
+
 fn with_enigo<T>(
     app_handle: &AppHandle,
     f: impl FnOnce(&mut Enigo) -> Result<T, String>,
 ) -> Result<T, String> {
     let enigo_state = app_handle
         .try_state::<EnigoState>()
-        .ok_or("Input simulation failed to initialize at startup. On Wayland, install wtype, dotool, or ydotool (e.g. sudo apt install wtype dotool) and restart, or switch to a paste method that uses X11.")?;
+        .ok_or(ENIGO_MISSING_HINT)?;
     let mut enigo = enigo_state
         .0
         .lock()
