@@ -12,9 +12,35 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(target_os = "linux")]
 use crate::utils::{is_kde_wayland, is_wayland};
 
+fn with_enigo<T>(
+    app_handle: &AppHandle,
+    f: impl FnOnce(&mut Enigo) -> Result<T, String>,
+) -> Result<T, String> {
+    let enigo_state = app_handle
+        .try_state::<EnigoState>()
+        .ok_or("Input simulation failed to initialize at startup. On Wayland, install wtype, dotool, or ydotool (e.g. sudo apt install wtype dotool) and restart, or switch to a paste method that uses X11.")?;
+    let mut enigo = enigo_state
+        .0
+        .lock()
+        .map_err(|e| format!("Failed to lock Enigo: {}", e))?;
+    f(&mut enigo)
+}
+
+fn write_text_to_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if is_wayland() && is_wl_copy_available() {
+        info!("Using wl-copy for clipboard write on Wayland");
+        return write_clipboard_via_wl_copy(text);
+    }
+
+    app_handle
+        .clipboard()
+        .write_text(text)
+        .map_err(|e| format!("Failed to write to clipboard: {}", e))
+}
+
 /// Pastes text using the clipboard: saves current content, writes text, sends paste keystroke, restores clipboard.
 fn paste_via_clipboard(
-    enigo: &mut Enigo,
     text: &str,
     app_handle: &AppHandle,
     paste_method: &PasteMethod,
@@ -33,23 +59,7 @@ fn paste_via_clipboard(
     };
 
     // Write text to clipboard first
-    // On Wayland, prefer wl-copy for better compatibility (especially with umlauts)
-    #[cfg(target_os = "linux")]
-    let write_result = if is_wayland() && is_wl_copy_available() {
-        info!("Using wl-copy for clipboard write on Wayland");
-        write_clipboard_via_wl_copy(text)
-    } else {
-        clipboard
-            .write_text(text)
-            .map_err(|e| format!("Failed to write to clipboard: {}", e))
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let write_result = clipboard
-        .write_text(text)
-        .map_err(|e| format!("Failed to write to clipboard: {}", e));
-
-    write_result?;
+    write_text_to_clipboard(app_handle, text)?;
 
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
@@ -62,12 +72,12 @@ fn paste_via_clipboard(
 
     // Fall back to enigo if no native tool handled it
     if !key_combo_sent {
-        match paste_method {
-            PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo)?,
-            PasteMethod::CtrlShiftV => input::send_paste_ctrl_shift_v(enigo)?,
-            PasteMethod::ShiftInsert => input::send_paste_shift_insert(enigo)?,
-            _ => return Err("Invalid paste method for clipboard paste".into()),
-        }
+        with_enigo(app_handle, |enigo| match paste_method {
+            PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo),
+            PasteMethod::CtrlShiftV => input::send_paste_ctrl_shift_v(enigo),
+            PasteMethod::ShiftInsert => input::send_paste_shift_insert(enigo),
+            _ => Err("Invalid paste method for clipboard paste".into()),
+        })?;
     }
 
     std::thread::sleep(Duration::from_millis(paste_delay_after_ms));
@@ -77,16 +87,7 @@ fn paste_via_clipboard(
     // an image is only restored when the clipboard held no text at all, which is
     // the case that used to silently wipe screenshots.
     if let Some(clipboard_content) = saved_text {
-        // On Wayland, prefer wl-copy for better compatibility
-        #[cfg(target_os = "linux")]
-        if is_wayland() && is_wl_copy_available() {
-            let _ = write_clipboard_via_wl_copy(&clipboard_content);
-        } else {
-            let _ = clipboard.write_text(&clipboard_content);
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        let _ = clipboard.write_text(&clipboard_content);
+        let _ = write_text_to_clipboard(app_handle, &clipboard_content);
     } else if let Some(image) = saved_image {
         info!("Restoring image to clipboard");
         let _ = clipboard.write_image(&image);
@@ -98,6 +99,25 @@ fn paste_via_clipboard(
     Ok(())
 }
 
+/// Iterates over a list of `(availability_check, action)` pairs and runs the
+/// first action whose tool is available. Returns `true` if a tool handled the
+/// request, `false` if all checks failed (so the caller can fall back).
+#[cfg(target_os = "linux")]
+#[allow(clippy::type_complexity)]
+fn try_tools_in_order(tools: &[(&dyn Fn() -> bool, &dyn Fn() -> Result<(), String>)]) -> bool {
+    for (is_available, run) in tools {
+        if is_available() {
+            match run() {
+                Ok(()) => return true,
+                Err(e) => {
+                    log::warn!("Typing tool failed, trying next: {}", e);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Attempts to send a key combination using Linux-native tools.
 /// Returns `Ok(true)` if a native tool handled it, `Ok(false)` to fall back to enigo.
 #[cfg(target_os = "linux")]
@@ -105,36 +125,33 @@ fn try_send_key_combo_linux(paste_method: &PasteMethod) -> Result<bool, String> 
     if is_wayland() {
         // Wayland: prefer wtype (but not on KDE), then dotool, then ydotool
         // Note: wtype doesn't work on KDE (no zwp_virtual_keyboard_manager_v1 support)
-        if !is_kde_wayland() && is_wtype_available() {
-            info!("Using wtype for key combo");
-            send_key_combo_via_wtype(paste_method)?;
-            return Ok(true);
-        }
-        if is_dotool_available() {
-            info!("Using dotool for key combo");
-            send_key_combo_via_dotool(paste_method)?;
-            return Ok(true);
-        }
-        if is_ydotool_available() {
-            info!("Using ydotool for key combo");
-            send_key_combo_via_ydotool(paste_method)?;
-            return Ok(true);
-        }
+        Ok(try_tools_in_order(&[
+            (&|| !is_kde_wayland() && is_wtype_available(), &|| {
+                info!("Using wtype for key combo");
+                send_key_combo_via_wtype(paste_method)
+            }),
+            (&is_dotool_available, &|| {
+                info!("Using dotool for key combo");
+                send_key_combo_via_dotool(paste_method)
+            }),
+            (&is_ydotool_available, &|| {
+                info!("Using ydotool for key combo");
+                send_key_combo_via_ydotool(paste_method)
+            }),
+        ]))
     } else {
         // X11: prefer xdotool, then ydotool
-        if is_xdotool_available() {
-            info!("Using xdotool for key combo");
-            send_key_combo_via_xdotool(paste_method)?;
-            return Ok(true);
-        }
-        if is_ydotool_available() {
-            info!("Using ydotool for key combo");
-            send_key_combo_via_ydotool(paste_method)?;
-            return Ok(true);
-        }
+        Ok(try_tools_in_order(&[
+            (&is_xdotool_available, &|| {
+                info!("Using xdotool for key combo");
+                send_key_combo_via_xdotool(paste_method)
+            }),
+            (&is_ydotool_available, &|| {
+                info!("Using ydotool for key combo");
+                send_key_combo_via_ydotool(paste_method)
+            }),
+        ]))
     }
-
-    Ok(false)
 }
 
 /// Attempts to type text directly using Linux-native tools.
@@ -179,43 +196,39 @@ fn try_direct_typing_linux(text: &str, preferred_tool: TypingTool) -> Result<boo
     // Auto mode - existing fallback chain
     if is_wayland() {
         // KDE Wayland: prefer kwtype (uses KDE Fake Input protocol, supports umlauts)
-        if is_kde_wayland() && is_kwtype_available() {
-            info!("Using kwtype for direct text input on KDE Wayland");
-            type_text_via_kwtype(text)?;
-            return Ok(true);
-        }
         // Wayland: prefer wtype, then dotool, then ydotool
         // Note: wtype doesn't work on KDE (no zwp_virtual_keyboard_manager_v1 support)
-        if !is_kde_wayland() && is_wtype_available() {
-            info!("Using wtype for direct text input");
-            type_text_via_wtype(text)?;
-            return Ok(true);
-        }
-        if is_dotool_available() {
-            info!("Using dotool for direct text input");
-            type_text_via_dotool(text)?;
-            return Ok(true);
-        }
-        if is_ydotool_available() {
-            info!("Using ydotool for direct text input");
-            type_text_via_ydotool(text)?;
-            return Ok(true);
-        }
+        Ok(try_tools_in_order(&[
+            (&|| is_kde_wayland() && is_kwtype_available(), &|| {
+                info!("Using kwtype for direct text input on KDE Wayland");
+                type_text_via_kwtype(text)
+            }),
+            (&|| !is_kde_wayland() && is_wtype_available(), &|| {
+                info!("Using wtype for direct text input");
+                type_text_via_wtype(text)
+            }),
+            (&is_dotool_available, &|| {
+                info!("Using dotool for direct text input");
+                type_text_via_dotool(text)
+            }),
+            (&is_ydotool_available, &|| {
+                info!("Using ydotool for direct text input");
+                type_text_via_ydotool(text)
+            }),
+        ]))
     } else {
         // X11: prefer xdotool, then ydotool
-        if is_xdotool_available() {
-            info!("Using xdotool for direct text input");
-            type_text_via_xdotool(text)?;
-            return Ok(true);
-        }
-        if is_ydotool_available() {
-            info!("Using ydotool for direct text input");
-            type_text_via_ydotool(text)?;
-            return Ok(true);
-        }
+        Ok(try_tools_in_order(&[
+            (&is_xdotool_available, &|| {
+                info!("Using xdotool for direct text input");
+                type_text_via_xdotool(text)
+            }),
+            (&is_ydotool_available, &|| {
+                info!("Using ydotool for direct text input");
+                type_text_via_ydotool(text)
+            }),
+        ]))
     }
-
-    Ok(false)
 }
 
 /// Returns the list of available typing tools on this system.
@@ -546,8 +559,8 @@ fn paste_via_external_script(text: &str, script_path: &str) -> Result<(), String
 
 /// Types text directly by simulating individual key presses.
 fn paste_direct(
-    enigo: &mut Enigo,
     text: &str,
+    app_handle: &AppHandle,
     #[cfg(target_os = "linux")] typing_tool: TypingTool,
 ) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -558,7 +571,7 @@ fn paste_direct(
         info!("Falling back to enigo for direct text input");
     }
 
-    input::paste_text_direct(enigo, text)
+    with_enigo(app_handle, |enigo| input::paste_text_direct(enigo, text))
 }
 
 fn send_return_key(enigo: &mut Enigo, key_type: AutoSubmitKey) -> Result<(), String> {
@@ -626,15 +639,6 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         paste_method, paste_delay_ms, paste_delay_after_ms
     );
 
-    // Get the managed Enigo instance
-    let enigo_state = app_handle
-        .try_state::<EnigoState>()
-        .ok_or("Enigo state not initialized")?;
-    let mut enigo = enigo_state
-        .0
-        .lock()
-        .map_err(|e| format!("Failed to lock Enigo: {}", e))?;
-
     // Perform the paste operation
     match paste_method {
         PasteMethod::None => {
@@ -642,15 +646,14 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         }
         PasteMethod::Direct => {
             paste_direct(
-                &mut enigo,
                 &text,
+                &app_handle,
                 #[cfg(target_os = "linux")]
                 settings.typing_tool,
             )?;
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
             paste_via_clipboard(
-                &mut enigo,
                 &text,
                 &app_handle,
                 &paste_method,
@@ -670,15 +673,14 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
 
     if should_send_auto_submit(settings.auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
-        send_return_key(&mut enigo, settings.auto_submit_key)?;
+        with_enigo(&app_handle, |enigo| {
+            send_return_key(enigo, settings.auto_submit_key)
+        })?;
     }
 
     // After pasting, optionally copy to clipboard based on settings
     if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
-        let clipboard = app_handle.clipboard();
-        clipboard
-            .write_text(&text)
-            .map_err(|e| format!("Failed to copy to clipboard: {}", e))?;
+        write_text_to_clipboard(&app_handle, &text)?;
     }
 
     Ok(())
